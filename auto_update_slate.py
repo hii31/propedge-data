@@ -25,7 +25,7 @@ import requests
 CONFIG_PATH = Path("config.json")
 OUTPUT_PATH = Path("slate.json")
 CURRENT_SEASON = "2026-27"
-DAYS_BACK_FOR_ESPN = 21
+DAYS_BACK_FOR_ESPN = 35
 
 GITHUB_OWNER = "hii31"
 GITHUB_REPO = "propedge-data"
@@ -437,7 +437,11 @@ def fetch_espn_analytics(days_back: int = DAYS_BACK_FOR_ESPN) -> tuple[list[dict
                 by_player[pid].append(item["log"])
 
             log = item["log"]
-            key = (item["opponent"], item["position"])
+            raw_pos = (item["position"] or "").upper().strip()
+            norm_pos = {"G": "PG", "F": "SF", "GF": "SG", "FG": "SG", "FC": "PF", "CF": "PF"}.get(raw_pos, raw_pos)
+            if norm_pos not in ("PG", "SG", "SF", "PF", "C"):
+                norm_pos = "SF"
+            key = (item["opponent"], norm_pos)
             game_opp_pos[key]["PTS"] += log["pts"]
             game_opp_pos[key]["REB"] += log["reb"]
             game_opp_pos[key]["AST"] += log["ast"]
@@ -617,8 +621,11 @@ def build_slate_json(
 
         today_opp = t_info["opponent"] if t_info else ""
         tmr_opp = tmr_info["opponent"] if tmr_info else ""
-        opp_dvp = dvp_ranks.get(today_opp, {}).get(pos, {}) if today_opp else {}
-        tmr_dvp = dvp_ranks.get(tmr_opp, {}).get(pos, {}) if tmr_opp else {}
+        norm_p = {"G": "PG", "F": "SF", "GF": "SG", "FG": "SG", "FC": "PF", "CF": "PF"}.get((pos or "").upper().strip(), (pos or "SF").upper().strip())
+        if norm_p not in ("PG", "SG", "SF", "PF", "C"):
+            norm_p = "SF"
+        opp_dvp = dvp_ranks.get(today_opp, {}).get(norm_p, {}) if today_opp else {}
+        tmr_dvp = dvp_ranks.get(tmr_opp, {}).get(norm_p, {}) if tmr_opp else {}
 
         final_players.append(
             {
