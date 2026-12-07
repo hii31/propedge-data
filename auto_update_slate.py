@@ -397,34 +397,41 @@ def _fetch_espn_boxscore(event_info: tuple[str, str, str, str, str]) -> dict[str
 
 
 def fetch_espn_analytics(days_back: int = DAYS_BACK_FOR_ESPN) -> tuple[list[dict[str, Any]], dict[str, dict[str, dict[str, int]]]]:
-    """FIX: Includes d=0 (TODAY'S completed games!) so finished games today immediately show stats."""
+    """Pulls full-season ESPN box scores (since 2026-10-20) for accurate team DvP + last 35 days for player L15 & ShotZones."""
     today = datetime.now(timezone.utc)
-    date_strs = [(today - timedelta(days=d)).strftime("%Y%m%d") for d in range(0, days_back + 1)]
-    print(f"\n[3/4] Fetching TODAY + last {days_back} days of completed ESPN box scores...")
+    season_start = datetime(2026, 10, 20, tzinfo=timezone.utc)
+    full_season_days = max(days_back, min(180, (today - season_start).days))
+    date_strs = [(today - timedelta(days=d)).strftime("%Y%m%d") for d in range(0, full_season_days + 1)]
+    recent_cutoff = (today - timedelta(days=14)).strftime("%Y%m%d")
+    shot_cutoff = (today - timedelta(days=28)).strftime("%Y%m%d")
+    print(f"\n[3/4] Fetching full-season ({full_season_days}d) ESPN box scores for team defense & L15 logs...")
 
     ordered_events: list[tuple[str, str, str, str, str]] = []
     seen_ev_ids: set[str] = set()
-    with ThreadPoolExecutor(max_workers=8) as pool:
+    with ThreadPoolExecutor(max_workers=10) as pool:
         for evs in pool.map(_fetch_espn_day_events, date_strs):
             for ev in evs:
                 if ev[0] not in seen_ev_ids:
                     seen_ev_ids.add(ev[0])
                     ordered_events.append(ev)
 
-    print(f"      Found {len(ordered_events)} completed games (including today's finished games). Downloading...")
-    with ThreadPoolExecutor(max_workers=10) as pool:
+    print(f"      Found {len(ordered_events)} season games. Downloading box scores...")
+    with ThreadPoolExecutor(max_workers=12) as pool:
         box_results = list(pool.map(_fetch_espn_boxscore, ordered_events))
 
     by_player: dict[str, list[dict[str, Any]]] = defaultdict(list)
     last_game_date: dict[str, str] = {}
     meta: dict[str, dict[str, str]] = {}
     agg_shots: dict[str, dict[str, list[int]]] = defaultdict(lambda: defaultdict(lambda: [0, 0]))
-    dvp_raw: dict[str, dict[str, dict[str, list[float]]]] = defaultdict(lambda: defaultdict(lambda: defaultdict(list)))
+    dvp_season_raw: dict[str, dict[str, dict[str, list[float]]]] = defaultdict(lambda: defaultdict(lambda: defaultdict(list)))
+    dvp_recent_raw: dict[str, dict[str, dict[str, list[float]]]] = defaultdict(lambda: defaultdict(lambda: defaultdict(list)))
 
     for res in box_results:
         game_opp_pos: dict[tuple[str, str], dict[str, float]] = defaultdict(lambda: defaultdict(float))
+        game_date_str = ""
         for item in res["entries"]:
             pid = item["id"]
+            game_date_str = item["dateStr"]
             if pid not in meta:
                 meta[pid] = {
                     "name": item["name"],
@@ -437,33 +444,52 @@ def fetch_espn_analytics(days_back: int = DAYS_BACK_FOR_ESPN) -> tuple[list[dict
                 by_player[pid].append(item["log"])
 
             log = item["log"]
-            raw_pos = (item["position"] or "").upper().strip()
-            norm_pos = {"G": "PG", "F": "SF", "GF": "SG", "FG": "SG", "FC": "PF", "CF": "PF"}.get(raw_pos, raw_pos)
-            if norm_pos not in ("PG", "SG", "SF", "PF", "C"):
-                norm_pos = "SF"
-            key = (item["opponent"], norm_pos)
-            game_opp_pos[key]["PTS"] += log["pts"]
-            game_opp_pos[key]["REB"] += log["reb"]
-            game_opp_pos[key]["AST"] += log["ast"]
-            game_opp_pos[key]["THREES"] += log["threes"]
-            game_opp_pos[key]["PRA"] += log["pts"] + log["reb"] + log["ast"]
+            raw_p = (item["position"] or "").upper().strip()
+            # Split generic G/F evenly across PG/SG or SF/PF instead of dumping all into PG/SF
+            pos_weights = (
+                [("PG", 0.5), ("SG", 0.5)] if raw_p == "G"
+                else [("SF", 0.5), ("PF", 0.5)] if raw_p == "F"
+                else [("SG", 0.5), ("SF", 0.5)] if raw_p in ("GF", "FG")
+                else [("PF", 0.5), ("C", 0.5)] if raw_p in ("FC", "CF")
+                else [(raw_p if raw_p in ("PG", "SG", "SF", "PF", "C") else "SF", 1.0)]
+            )
+            for npos, wt in pos_weights:
+                key = (item["opponent"], npos)
+                game_opp_pos[key]["PTS"] += log["pts"] * wt
+                game_opp_pos[key]["REB"] += log["reb"] * wt
+                game_opp_pos[key]["AST"] += log["ast"] * wt
+                game_opp_pos[key]["THREES"] += log["threes"] * wt
+                game_opp_pos[key]["PRA"] += (log["pts"] + log["reb"] + log["ast"]) * wt
 
         for (opp, pos), totals in game_opp_pos.items():
             for m_key, val in totals.items():
-                dvp_raw[opp][pos][m_key].append(val)
+                dvp_season_raw[opp][pos][m_key].append(val)
+                if game_date_str >= recent_cutoff:
+                    dvp_recent_raw[opp][pos][m_key].append(val)
 
-        for pid, zmap in res["shots"].items():
-            for z, (m, a) in zmap.items():
-                agg_shots[pid][z][0] += m
-                agg_shots[pid][z][1] += a
+        if not game_date_str or game_date_str >= shot_cutoff:
+            for pid, zmap in res["shots"].items():
+                for z, (m, a) in zmap.items():
+                    agg_shots[pid][z][0] += m
+                    agg_shots[pid][z][1] += a
 
+    # Blend 70% full-season DvP + 30% recent 14-day DvP before ranking 1..30
     dvp_ranks: dict[str, dict[str, dict[str, int]]] = defaultdict(lambda: defaultdict(dict))
     for pos in ("PG", "SG", "SF", "PF", "C"):
         for m in ("PTS", "REB", "AST", "THREES", "PRA"):
-            team_avgs = [(team, sum(vals) / len(vals)) for team, pmap in dvp_raw.items() for vals in [pmap[pos][m]] if vals]
-            team_avgs.sort(key=lambda x: x[1])
-            total_teams = max(1, len(team_avgs))
-            for rank_i, (team, _) in enumerate(team_avgs, 1):
+            blended_avgs = []
+            for team, pmap in dvp_season_raw.items():
+                s_vals = pmap[pos][m]
+                if not s_vals:
+                    continue
+                s_avg = sum(s_vals) / len(s_vals)
+                r_vals = dvp_recent_raw[team][pos][m]
+                r_avg = (sum(r_vals) / len(r_vals)) if r_vals else s_avg
+                blended = 0.70 * s_avg + 0.30 * r_avg
+                blended_avgs.append((team, blended))
+            blended_avgs.sort(key=lambda x: x[1])
+            total_teams = max(1, len(blended_avgs))
+            for rank_i, (team, _) in enumerate(blended_avgs, 1):
                 dvp_ranks[team][pos][m] = max(1, min(30, int(round((rank_i / total_teams) * 30))))
 
     today_dt = datetime.now(timezone.utc).date()
