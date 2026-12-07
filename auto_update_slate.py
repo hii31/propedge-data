@@ -473,23 +473,19 @@ def fetch_espn_analytics(days_back: int = DAYS_BACK_FOR_ESPN) -> tuple[list[dict
                     agg_shots[pid][z][0] += m
                     agg_shots[pid][z][1] += a
 
-    # Blend 70% full-season DvP + 30% recent 14-day DvP before ranking 1..30
+    # 100% full-season DvP averages (no recent 14-day swing) before ranking 1..30
     dvp_ranks: dict[str, dict[str, dict[str, int]]] = defaultdict(lambda: defaultdict(dict))
     for pos in ("PG", "SG", "SF", "PF", "C"):
         for m in ("PTS", "REB", "AST", "THREES", "PRA"):
-            blended_avgs = []
+            season_avgs = []
             for team, pmap in dvp_season_raw.items():
                 s_vals = pmap[pos][m]
                 if not s_vals:
                     continue
-                s_avg = sum(s_vals) / len(s_vals)
-                r_vals = dvp_recent_raw[team][pos][m]
-                r_avg = (sum(r_vals) / len(r_vals)) if r_vals else s_avg
-                blended = 0.70 * s_avg + 0.30 * r_avg
-                blended_avgs.append((team, blended))
-            blended_avgs.sort(key=lambda x: x[1])
-            total_teams = max(1, len(blended_avgs))
-            for rank_i, (team, _) in enumerate(blended_avgs, 1):
+                season_avgs.append((team, sum(s_vals) / len(s_vals)))
+            season_avgs.sort(key=lambda x: x[1])
+            total_teams = max(1, len(season_avgs))
+            for rank_i, (team, _) in enumerate(season_avgs, 1):
                 dvp_ranks[team][pos][m] = max(1, min(30, int(round((rank_i / total_teams) * 30))))
 
     today_dt = datetime.now(timezone.utc).date()
