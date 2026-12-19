@@ -37,7 +37,6 @@ jobs:
         run: |
           git config user.name "PropEdge Bot"
           git config user.email "bot@propedge.local"
-          git add slate.json
+          git add slate.json pick_history.json
           git diff --staged --quiet || git commit -m "Auto-update NBA slate.json"
           git push
-
