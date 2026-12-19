@@ -10,6 +10,7 @@ Fixes & Upgrades:
 
 from __future__ import annotations
 
+import base64
 import os
 import json
 import math
@@ -210,8 +211,10 @@ def fetch_espn_injuries() -> dict[str, str]:
         resp = requests.get(url, headers=BROWSER_HEADERS, timeout=15)
         resp.raise_for_status()
         for team_block in resp.json().get("injuries", []):
+            block_team = norm_abbr(str(team_block.get("team", {}).get("abbreviation", "") or team_block.get("abbreviation", "")))
             for item in team_block.get("injuries", []):
                 ath = item.get("athlete", {})
+                ath_team = norm_abbr(str(ath.get("team", {}).get("abbreviation", "") or block_team))
                 name = normalize_name(str(ath.get("displayName", "")))
                 status_raw = str(item.get("status", "")).upper().strip()
                 if not name or not status_raw:
@@ -226,7 +229,10 @@ def fetch_espn_injuries() -> dict[str, str]:
                     tag = "DTD"
                 else:
                     tag = status_raw[:12]
-                injuries[name] = tag
+                if ath_team:
+                    injuries[f"{ath_team}:{name}"] = tag
+                else:
+                    injuries[name] = tag
         print(f"      Loaded {len(injuries)} active NBA injury listings.")
     except Exception as exc:
         print(f"      Warning: Could not fetch injury report ({exc}).")
@@ -473,23 +479,19 @@ def fetch_espn_analytics(days_back: int = DAYS_BACK_FOR_ESPN) -> tuple[list[dict
                     agg_shots[pid][z][0] += m
                     agg_shots[pid][z][1] += a
 
-    # Blend 70% full-season DvP + 30% recent 14-day DvP before ranking 1..30
+    # 100% full-season DvP averages (no recent 14-day swing) before ranking 1..30
     dvp_ranks: dict[str, dict[str, dict[str, int]]] = defaultdict(lambda: defaultdict(dict))
     for pos in ("PG", "SG", "SF", "PF", "C"):
         for m in ("PTS", "REB", "AST", "THREES", "PRA"):
-            blended_avgs = []
+            season_avgs = []
             for team, pmap in dvp_season_raw.items():
                 s_vals = pmap[pos][m]
                 if not s_vals:
                     continue
-                s_avg = sum(s_vals) / len(s_vals)
-                r_vals = dvp_recent_raw[team][pos][m]
-                r_avg = (sum(r_vals) / len(r_vals)) if r_vals else s_avg
-                blended = 0.70 * s_avg + 0.30 * r_avg
-                blended_avgs.append((team, blended))
-            blended_avgs.sort(key=lambda x: x[1])
-            total_teams = max(1, len(blended_avgs))
-            for rank_i, (team, _) in enumerate(blended_avgs, 1):
+                season_avgs.append((team, sum(s_vals) / len(s_vals)))
+            season_avgs.sort(key=lambda x: x[1])
+            total_teams = max(1, len(season_avgs))
+            for rank_i, (team, _) in enumerate(season_avgs, 1):
                 dvp_ranks[team][pos][m] = max(1, min(30, int(round((rank_i / total_teams) * 30))))
 
     today_dt = datetime.now(timezone.utc).date()
@@ -582,23 +584,36 @@ def fetch_odds_api_props(api_key: str) -> dict[str, dict[str, dict[str, float]]]
                 m_key = ODDS_MARKET_MAP.get(market.get("key", ""))
                 if not m_key:
                     continue
-                grouped: dict[str, dict[str, float]] = defaultdict(dict)
+                by_player_pt: dict[str, dict[float, dict[str, float]]] = defaultdict(lambda: defaultdict(dict))
                 for out in market.get("outcomes", []):
                     p_name = normalize_name(out.get("description", ""))
                     if not p_name or out.get("point") is None or out.get("price") is None:
                         continue
-                    grouped[p_name]["line"] = float(out["point"])
-                    if out.get("name") == "Over":
-                        grouped[p_name]["overOdds"] = float(out["price"])
-                    elif out.get("name") == "Under":
-                        grouped[p_name]["underOdds"] = float(out["price"])
-                for p_name, vals in grouped.items():
-                    if m_key not in props_by_player[p_name] and "line" in vals:
-                        props_by_player[p_name][m_key] = {
-                            "line": vals["line"],
-                            "overOdds": vals.get("overOdds", 1.90),
-                            "underOdds": vals.get("underOdds", 1.90),
-                        }
+                    pt = round(float(out["point"]), 1)
+                    side_name = str(out.get("name", "")).strip()
+                    if side_name == "Over":
+                        by_player_pt[p_name][pt]["overOdds"] = float(out["price"])
+                    elif side_name == "Under":
+                        by_player_pt[p_name][pt]["underOdds"] = float(out["price"])
+                for p_name, pt_map in by_player_pt.items():
+                    if m_key in props_by_player[p_name]:
+                        continue
+                    # Pick the balanced two-sided main line (reject one-sided alternate milestones)
+                    two_sided = [(pt, v) for pt, v in pt_map.items() if "overOdds" in v and "underOdds" in v]
+                    if not two_sided:
+                        continue
+                    best_pt, best_vals = min(
+                        two_sided,
+                        key=lambda kv: (
+                            abs(kv[1]["overOdds"] - kv[1]["underOdds"]),
+                            abs(kv[1]["overOdds"] - 1.90) + abs(kv[1]["underOdds"] - 1.90),
+                        ),
+                    )
+                    props_by_player[p_name][m_key] = {
+                        "line": best_pt,
+                        "overOdds": best_vals["overOdds"],
+                        "underOdds": best_vals["underOdds"],
+                    }
         time.sleep(0.2)
 
     print(f"      Matched live lines for {len(props_by_player)} players. Remaining credits: {remaining}")
@@ -635,13 +650,23 @@ def build_slate_json(
         avg_3pm = sum(g["threes"] for g in recent) / len(recent)
         avg_pra = avg_pts + avg_reb + avg_ast
 
-        p_live = live_props.get(norm, {})
-        has_live = bool(p_live)
+        def sanitize_line(cand: dict[str, float] | None, avg_val: float, min_abs_gap: float) -> tuple[dict[str, float], bool]:
+            fallback = {"line": round_half(avg_val), "overOdds": 1.90, "underOdds": 1.90}
+            if not cand or "line" not in cand:
+                return fallback, False
+            lv = float(cand["line"])
+            gap = abs(lv - avg_val)
+            rel = gap / max(avg_val, 1.0)
+            if gap >= min_abs_gap and rel >= 0.45:
+                return fallback, False
+            return cand, True
 
-        pts_line = p_live.get("PTS", {"line": round_half(avg_pts), "overOdds": 1.90, "underOdds": 1.90})
-        reb_line = p_live.get("REB", {"line": round_half(avg_reb), "overOdds": 1.90, "underOdds": 1.90})
-        ast_line = p_live.get("AST", {"line": round_half(avg_ast), "overOdds": 1.90, "underOdds": 1.90})
-        thr_line = p_live.get("THREES", {"line": round_half(avg_3pm), "overOdds": 1.90, "underOdds": 1.90})
+        p_live = live_props.get(norm, {})
+        pts_line, ok_pts = sanitize_line(p_live.get("PTS"), avg_pts, 4.5)
+        reb_line, ok_reb = sanitize_line(p_live.get("REB"), avg_reb, 2.5)
+        ast_line, ok_ast = sanitize_line(p_live.get("AST"), avg_ast, 2.5)
+        thr_line, ok_thr = sanitize_line(p_live.get("THREES"), avg_3pm, 1.5)
+        has_live = ok_pts or ok_reb or ok_ast or ok_thr
         pra_val = round_half(pts_line["line"] + reb_line["line"] + ast_line["line"]) if has_live else round_half(avg_pra)
         pra_line = {"line": pra_val, "overOdds": 1.90, "underOdds": 1.90}
 
@@ -671,7 +696,7 @@ def build_slate_json(
                 "tomorrowOpponent": tmr_opp,
                 "tomorrowGameTime": tmr_info["gameTime"] if tmr_info else "",
                 "hasLiveOdds": has_live,
-                "injuryStatus": injuries.get(norm),
+                "injuryStatus": injuries.get(f"{team}:{norm}") or injuries.get(norm),
                 "restTag": p.get("restTag", "1d Rest"),
                 "dvp": {m: opp_dvp.get(m, 15) for m in ("PTS", "REB", "AST", "THREES", "PRA")},
                 "tomorrowDvp": {m: tmr_dvp.get(m, 15) for m in ("PTS", "REB", "AST", "THREES", "PRA")},
@@ -741,6 +766,198 @@ def push_slate_to_github(slate_path: Path) -> None:
         print(f"Auto-push error: {exc}")
 
 
+
+PICK_HISTORY_PATH = Path(__file__).resolve().parent / "pick_history.json"
+
+
+def _stat_from_log(log: dict[str, Any], market: str) -> float:
+    if market == "PTS":
+        return float(log.get("pts", log.get("points", 0)) or 0)
+    if market == "REB":
+        return float(log.get("reb", log.get("rebounds", 0)) or 0)
+    if market == "AST":
+        return float(log.get("ast", log.get("assists", 0)) or 0)
+    if market == "THREES":
+        return float(log.get("threes", log.get("threesMade", 0)) or 0)
+    pts = float(log.get("pts", log.get("points", 0)) or 0)
+    reb = float(log.get("reb", log.get("rebounds", 0)) or 0)
+    ast = float(log.get("ast", log.get("assists", 0)) or 0)
+    return pts + reb + ast
+
+
+def update_pick_history(slate: dict[str, Any]) -> dict[str, Any]:
+    if PICK_HISTORY_PATH.exists():
+        try:
+            history = json.loads(PICK_HISTORY_PATH.read_text(encoding="utf-8"))
+        except Exception:
+            history = {}
+    else:
+        history = {}
+
+    dates_map: dict[str, list[dict[str, Any]]] = history.get("dates", {})
+    snaps_map: dict[str, dict[str, Any]] = history.get("gameSnapshots", {})
+    players_by_id = {p["id"]: p for p in slate.get("players", [])}
+    players_by_name = {normalize_name(p["name"]): p for p in slate.get("players", [])}
+
+    # 1. Auto-grade any PENDING picks across dates_map and snaps_map from real ESPN logs
+    def try_grade(pk: dict[str, Any], target_date: str | None = None) -> None:
+        if pk.get("status") in ("HIT", "MISS", "PUSH"):
+            return
+        pl = players_by_id.get(pk.get("playerId", "")) or players_by_name.get(normalize_name(pk.get("playerName", "")))
+        if not pl:
+            return
+        opp = str(pk.get("opponent", "")).upper()
+        for lg in pl.get("gameLogs", []):
+            lg_opp = str(lg.get("opponent", "")).upper()
+            lg_date = str(lg.get("date", ""))
+            if opp and lg_opp != opp:
+                continue
+            if target_date and lg_date:
+                try:
+                    t_dt = datetime.strptime(target_date, "%Y-%m-%d").date()
+                    valid_labels = {
+                        (t_dt + timedelta(days=delta)).strftime("%b %d").replace(" 0", " ")
+                        for delta in (-1, 0, 1)
+                    }
+                    norm_lg = lg_date.replace(" 0", " ").strip()
+                    if "-" in lg_date:
+                        if lg_date < target_date:
+                            continue
+                    elif norm_lg not in valid_labels:
+                        continue
+                except Exception:
+                    pass
+            actual = _stat_from_log(lg, pk.get("market", "PTS"))
+            line = float(pk.get("line", 0))
+            side = pk.get("pickSide", "Over")
+            pk["actualStat"] = actual
+            if side == "Over":
+                pk["status"] = "HIT" if actual > line else ("MISS" if actual < line else "PUSH")
+            else:
+                pk["status"] = "HIT" if actual < line else ("MISS" if actual > line else "PUSH")
+            break
+
+    for d_key, plist in dates_map.items():
+        for pk in plist:
+            try_grade(pk, d_key)
+    for g_id, snap in snaps_map.items():
+        s_date = snap.get("dateKey")
+        for pk in snap.get("picks", []):
+            try_grade(pk, s_date)
+
+    # 2. Score today's candidates & lock per-game + daily Top 10 snapshots
+    today_pht = (datetime.now(timezone.utc) + timedelta(hours=8)).strftime("%Y-%m-%d")
+    today_cands: list[dict[str, Any]] = []
+    for pl in slate.get("players", []):
+        inj = str(pl.get("injuryStatus", "")).upper()
+        if "OUT" in inj or "DOUBT" in inj:
+            continue
+        if not (pl.get("onTodaySlate") or pl.get("gameState") in ("TODAY", "LIVE")):
+            continue
+        logs = pl.get("gameLogs", [])[:10]
+        if len(logs) < 3:
+            continue
+        opp = pl.get("opponent", "")
+        lines_obj = pl.get("lines") or {}
+        for mkt in ("PTS", "REB", "AST", "THREES", "PRA"):
+            m_info = lines_obj.get(mkt) or {}
+            line = float(m_info.get("line", 0) or 0)
+            if line <= 0:
+                continue
+            vals = [_stat_from_log(l, mkt) for l in logs]
+            avg_raw = sum(vals) / len(vals)
+            over_pct = round((sum(1 for v in vals if v > line) * 100.0) / len(vals))
+            side = "Over" if over_pct >= 50 else "Under"
+            hit_pct = over_pct if side == "Over" else (100 - over_pct)
+            if hit_pct < 60:
+                continue
+            if side == "Under" and mkt == "THREES" and line <= 0.5 and avg_raw < 0.5:
+                continue
+            odds = float(m_info.get("overOdds" if side == "Over" else "underOdds", 1.90) or 1.90)
+            implied = 100.0 / max(1.01, odds)
+            ev_pct = round(hit_pct - implied, 1)
+            avg_val = round(avg_raw, 1)
+            edge = round(min(9.9, max(1.0, (hit_pct / 10.0) + (0.4 if pl.get("hasLiveOdds") else 0.0))), 1)
+            tier = "LOCK" if (pl.get("hasLiveOdds") and edge >= 8.2 and ev_pct >= 5.0) else ("STRONG" if edge >= 7.2 else "VALUE")
+            today_cands.append({
+                "id": f"{pl['id']}_{mkt}_{side}",
+                "playerId": pl["id"],
+                "playerName": pl["name"],
+                "headshotUrl": pl.get("headshotUrl", ""),
+                "team": pl["team"],
+                "position": pl.get("position", "G"),
+                "opponent": opp,
+                "matchup": pl.get("matchup", ""),
+                "market": mkt,
+                "pickSide": side,
+                "line": line,
+                "odds": odds,
+                "projStat": avg_val,
+                "edgeScore": edge,
+                "tier": tier,
+                "hitPctL10": hit_pct,
+                "evPct": ev_pct,
+                "dvpRank": int((pl.get("dvp") or {}).get(mkt, 15)),
+                "hasLiveOdds": bool(pl.get("hasLiveOdds")),
+                "status": "PENDING",
+                "actualStat": None,
+            })
+
+    today_cands.sort(key=lambda x: (x["edgeScore"], x["evPct"]), reverse=True)
+    if today_pht not in dates_map and today_cands:
+        top10_daily = []
+        seen_players = set()
+        for c in today_cands:
+            if c["playerId"] in seen_players:
+                continue
+            seen_players.add(c["playerId"])
+            c_copy = dict(c)
+            c_copy["rank"] = len(top10_daily) + 1
+            c_copy["dateKey"] = today_pht
+            top10_daily.append(c_copy)
+            if len(top10_daily) >= 10:
+                break
+        if top10_daily:
+            dates_map[today_pht] = top10_daily
+
+    # Lock per-game Top 10 snapshots if not yet locked
+    for g in slate.get("games", []):
+        gid = g["id"]
+        if gid in snaps_map:
+            continue
+        away, home = g.get("awayTeam", ""), g.get("homeTeam", "")
+        g_cands = [dict(c) for c in today_cands if c["team"] in (away, home)]
+        if g_cands:
+            for idx, c in enumerate(g_cands[:10], 1):
+                c["rank"] = idx
+            snaps_map[gid] = {
+                "gameId": gid,
+                "dateKey": today_pht,
+                "matchup": g.get("matchup", f"{away} @ {home}"),
+                "awayTeam": away,
+                "homeTeam": home,
+                "lockedAtMs": int(time.time() * 1000),
+                "backfilled": g.get("bucket") in ("LIVE", "DONE"),
+                "picks": g_cands[:10],
+            }
+
+    # Trim to rolling 30 days / 40 game snapshots
+    sorted_dates = sorted(dates_map.keys(), reverse=True)[:30]
+    dates_map = {k: dates_map[k] for k in sorted_dates}
+    if len(snaps_map) > 40:
+        keep_ids = sorted(snaps_map.keys(), key=lambda k: snaps_map[k].get("lockedAtMs", 0), reverse=True)[:40]
+        snaps_map = {k: snaps_map[k] for k in keep_ids}
+
+    payload = {
+        "updatedAt": slate.get("updatedAt"),
+        "dates": dates_map,
+        "gameSnapshots": snaps_map,
+    }
+    PICK_HISTORY_PATH.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
+    print(f"      Saved {PICK_HISTORY_PATH.name} ({len(dates_map)} days, {len(snaps_map)} game snapshots)")
+    return payload
+
+
 def main() -> None:
     api_key = load_or_prompt_api_key()
     games, today_map, tmr_map = fetch_today_and_tomorrow_schedules()
@@ -748,6 +965,7 @@ def main() -> None:
     players, dvp_ranks = fetch_espn_analytics(DAYS_BACK_FOR_ESPN)
     live_props = fetch_odds_api_props(api_key)
     slate = build_slate_json(games, players, today_map, tmr_map, injuries, dvp_ranks, live_props)
+    slate["pickHistory"] = update_pick_history(slate)
 
     OUTPUT_PATH.write_text(json.dumps(slate, separators=(",", ":")), encoding="utf-8")
     size_kb = OUTPUT_PATH.stat().st_size / 1024.0
